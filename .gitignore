@@ -1,0 +1,17 @@
+﻿.env
+.env.*
+!.env.example
+chroma_db/
+temp_uploads/
+unified_rag_app.db
+*.sqlite3
+!**/knowledge_base.sqlite3
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+build/
