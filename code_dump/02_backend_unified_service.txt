@@ -1,3 +1,179 @@
+=== FILE: ostis_adapter\Dockerfile ===
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+RUN mkdir -p /data
+
+EXPOSE 8090
+
+ENV PYTHONUNBUFFERED=1
+ENV OSTIS_STORAGE_DIR=/data
+
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8090"]
+
+=== FILE: ostis_adapter\main.py ===
+import json
+import logging
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger("ostis_adapter")
+logging.basicConfig(level=logging.INFO)
+
+STORAGE_DIR = Path(os.getenv("OSTIS_STORAGE_DIR", "./ostis_adapter_data"))
+STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+CASES_FILE = STORAGE_DIR / "cases.json"
+SCS_DIR = STORAGE_DIR / "scs"
+SCS_DIR.mkdir(parents=True, exist_ok=True)
+SC_MACHINE_URL = os.getenv("SC_MACHINE_URL", "").strip()
+
+app = FastAPI(title="OSTIS HTTP Adapter Service", version="1.0.0")
+
+
+class StoreCasePayload(BaseModel):
+    record: dict[str, Any] = Field(default_factory=dict)
+    scs: str = Field(default="")
+
+
+def _load_cases() -> list[dict[str, Any]]:
+    if not CASES_FILE.exists():
+        return []
+    try:
+        data = json.loads(CASES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_cases(items: list[dict[str, Any]]) -> None:
+    CASES_FILE.write_text(
+        json.dumps(items, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+
+
+def _push_to_sc_machine(project_id: str, scs_text: str) -> str | None:
+    if not SC_MACHINE_URL:
+        return None
+    try:
+        from sc_client import client as sc_client
+        from sc_client.constants import sc_types
+        from sc_client.models import ScConstruction, ScLinkContent, ScLinkContentType
+
+        sc_client.connect(SC_MACHINE_URL)
+        try:
+            construction = ScConstruction()
+            construction.create_node(sc_types.NODE_CONST_CLASS, "project_node")
+            construction.create_link(
+                sc_types.LINK_CONST,
+                ScLinkContent(project_id, ScLinkContentType.STRING),
+                "idtf_link",
+            )
+            construction.create_edge(
+                sc_types.EDGE_D_COMMON_CONST,
+                "project_node",
+                "idtf_link",
+            )
+            addrs = sc_client.create_elements(construction)
+
+            scs_statements = [
+                line.strip()
+                for line in scs_text.split(";;")
+                if line.strip() and not line.strip().startswith("//")
+            ]
+            if scs_statements and hasattr(sc_client, "create_elements_by_scs"):
+                sc_client.create_elements_by_scs(
+                    [f"{stmt};;" for stmt in scs_statements]
+                )
+
+            if addrs:
+                return f"sc_addr_{addrs[0].value}"
+        finally:
+            sc_client.disconnect()
+    except Exception as exc:
+        logger.warning("sc-machine sync skipped: %s", exc)
+    return None
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "ostis-adapter",
+        "sc_machine_url": SC_MACHINE_URL or None,
+        "stored_cases": len(_load_cases()),
+    }
+
+
+@app.get("/api/ostis/hash/{deduplication_hash}")
+async def get_by_hash(deduplication_hash: str) -> dict[str, Any]:
+    for item in reversed(_load_cases()):
+        if str(item.get("deduplication_hash", "")) == deduplication_hash:
+            return item
+    raise HTTPException(status_code=404, detail="Deduplication hash not found")
+
+
+@app.get("/api/ostis/similar")
+async def find_similar(
+    language: str = Query(...),
+    domain: str = Query(...),
+) -> dict[str, Any]:
+    lang_norm = language.strip().lower()
+    dom_norm = domain.strip().lower()
+    for item in reversed(_load_cases()):
+        cat = item.get("category") or {}
+        item_lang = str(cat.get("language_category", "")).strip().lower()
+        item_dom = str(cat.get("domain_category", "")).strip().lower()
+        if item_lang == lang_norm and item_dom == dom_norm:
+            return item
+    raise HTTPException(status_code=404, detail="Similar case not found")
+
+
+@app.post("/api/ostis/cases")
+async def store_case(payload: StoreCasePayload) -> dict[str, str]:
+    record = dict(payload.record)
+    project_id = str(record.get("project_id") or f"proj_{uuid.uuid4().hex[:8]}")
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", project_id)
+
+    sc_addr = _push_to_sc_machine(project_id, payload.scs) or f"sc_addr_{uuid.uuid4().hex[:12]}"
+
+    (SCS_DIR / f"{safe_name}.scs").write_text(payload.scs, encoding="utf-8")
+
+    stored_entry = dict(record)
+    stored_entry["scs_code"] = payload.scs
+    stored_entry["sc_addr"] = sc_addr
+
+    cases = _load_cases()
+    cases = [c for c in cases if str(c.get("project_id")) != project_id]
+    cases.append(stored_entry)
+    _save_cases(cases)
+
+    return {"sc_addr": sc_addr}
+
+
+@app.get("/api/ostis/cases")
+async def list_cases() -> dict[str, list[dict[str, Any]]]:
+    return {"items": _load_cases()}
+
+=== FILE: ostis_adapter\requirements.txt ===
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.6.0
+py-sc-client>=0.3.0
+
 === FILE: unified_service\.dockerignore ===
 # Python
 __pycache__/
@@ -1020,7 +1196,8 @@ HF_TOKEN=your_huggingface_token_here
 LOG_LEVEL=INFO
 LOG_FILE=unified_service.log
 
-
+OSTIS_API_URL=http://127.0.0.1:8090
+OSTIS_TIMEOUT=10.0
 
 === FILE: unified_service\main.py ===
 """
@@ -3385,7 +3562,7 @@ for path_entry in (str(RAG_AGENTS_DIR), str(AGENT1_DIR)):
 from agent5.ostis_ontology import (
     AbstractOstisGateway,
     HttpOstisGateway,
-    LocalDictionaryOstisGateway,
+    create_ostis_gateway,
 )
 from app.infrastructure.project_repo import FileProjectRepository
 from config import settings as unified_settings
@@ -3485,11 +3662,7 @@ class RagArchitectService:
     def _ensure_runtime(self):
         if self._workflow is None or self._ostis_gateway is None:
             self._catalog_sync_info = sync_unified_db_to_agent2()
-            ostis_url = os.getenv("OSTIS_HTTP_URL") or os.getenv("OSTIS_SERVICE_URL")
-            self._ostis_gateway = ConfigurableOstisGateway(
-                http_base_url=ostis_url,
-                local_dir=OSTIS_KB_DIR,
-            )
+            self._ostis_gateway = create_ostis_gateway(local_dir=OSTIS_KB_DIR)
             self._workflow, _ = build_master_workflow(
                 agent3_llm=self._build_agent3_llm(),
                 ostis_gateway=self._ostis_gateway,
