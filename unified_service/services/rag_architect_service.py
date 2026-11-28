@@ -93,7 +93,7 @@ class ConfigurableOstisGateway(AbstractOstisGateway):
         if self._http is not None:
             try:
                 sc_addr = await self._http.store(record_dict, scs_text)
-                await self._local.store(record_dict, scs_text)
+                # await self._local.store(record_dict, scs_text)
                 return sc_addr
             except Exception as exc:
                 logger.warning("HttpOstisGateway.store fallback to local: %s", exc)
