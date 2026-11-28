@@ -89,59 +89,257 @@
 
 После копирования или замены директории `problem-solver/py` внутри вашего репозитория `ostis-ann` откройте терминал в **корневой папке проекта (`<путь_к_ostis-ann>`)** и выполните следующие шаги:
 
-### Шаг 1. Настройте переменные окружения (`.env`)
-Создайте `.env` в `problem-solver/py/unified_service` из шаблона `env.example` и убедитесь, что заданы параметры HTTP-шлюза OSTIS:
 
-**PowerShell (Windows):**
-```powershell
-cd problem-solver/py/unified_service
-if (-not (Test-Path ".env") -and (Test-Path "env.example")) {
-    Copy-Item "env.example" ".env"
-}
-cd ../../..
-```
-
-**Bash (Linux / macOS / Git Bash):**
-```bash
-cd problem-solver/py/unified_service
-[ ! -f .env ] && [ -f env.example ] && cp env.example .env
-cd ../../..
-```
-
-Основные переменные окружения для `unified_service`:
-* `OSTIS_API_URL=http://127.0.0.1:8090` (при локальном запуске) или `http://ostis-adapter:8090` (внутри Docker-сети) — адрес HTTP-адаптера OSTIS. Если переменная не задана, Агент 5 автоматически использует локальный файловый словарь.
-* `OSTIS_TIMEOUT=10.0` — таймаут HTTP-запросов к адаптеру OSTIS в секундах.
-* `RAG_DESIGNER_AGENT3_LLM=none` — режим работы Агента 3 (`none` — детерминированное ранжирование, `ollama` или `openai` — с подключением LLM).
-
-### Шаг 2. Подключите сервис `ostis-adapter` в корневом `docker-compose.yml`
-Добавьте в секцию `services:` вашего `docker-compose.yml` контейнер адаптера OSTIS и укажите его адрес для `unified-api` в общей сети (`ostis-ann`):
+### Шаг 1. Подключите сервис в корневом `docker-compose.yml`
+Замените код вашего `docker-compose.yml` на этот:
 
 ```yaml
-  ostis-adapter:
+  version: "3.8"
+
+services:
+  # Unified API Service - combines all microservices
+  unified-api:
     build:
-      context: ./problem-solver/py/ostis_adapter
+      context: ./problem-solver/py/unified_service
       dockerfile: Dockerfile
-    container_name: ostis-ann-ostis-adapter
+    image: ostis-ann-unified-api:latest
+    container_name: ostis-ann-unified-api
+    restart: unless-stopped
     ports:
-      - "8090:8090"
-    environment:
-      - OSTIS_STORAGE_DIR=/data
-      - SC_MACHINE_URL=${SC_MACHINE_URL:-}
+      - "8000:8000"
     volumes:
-      - ostis_adapter_data:/data
+      - ./problem-solver/py/unified_service:/app:delegated
+      - ./kb:/ostis-ann/kb
+      - unified-chroma-db:/app/chroma_db
+      - huggingface-cache:/root/.cache/huggingface
+    environment:
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - LLM_MODEL=Tinyllama 
+      - CHROMA_PERSIST_DIRECTORY=/app/chroma_db
+      - SQLITE_DB_NAME=/app/unified_rag_app.db
+      - LOG_LEVEL=INFO
+      - SC_MACHINE_URL=ws://problem-solver:8090/ws_json
+      - OSTIS_KB_DIR=/ostis-ann/kb/experience
+      - OSTIS_HTTP_URL=http://127.0.0.1:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: [ "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload" ]
     networks:
       - ostis-ann
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+
+  frontend:
+    build:
+      context: ./problem-solver/py/app/frontend
+      dockerfile: Dockerfile
+    image: ostis-ann-frontend:dev
+    container_name: ostis-ann-frontend
     restart: unless-stopped
+    ports:
+      - "5173:5173"
+      - "8080:8080"
+    volumes:
+      - ./problem-solver/py/app/frontend:/app:delegated
+      - /app/node_modules
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+      - VITE_KEYCLOAK_BASE=http://localhost:8081
+      - VITE_KEYCLOAK_REALM=ostis-ann
+      - VITE_KEYCLOAK_CLIENT_ID=spa-client
+      - VITE_REDIRECT_URI=http://localhost:8080/auth/callback
+      # Frontend talks to gateway, which proxies /api/* to backend API
+      - VITE_GATEWAY_BASE=http://localhost:8001
+    command: [ "npm", "run", "dev", "--", "--host", "0.0.0.0" ]
+    networks:
+      - ostis-ann
+
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: changeme
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./db/initdb:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 10s
+      retries: 5
+    networks:
+      - ostis-ann
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    container_name: keycloak
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: "jdbc:postgresql://postgres:5432/keycloak"
+      KC_DB_USERNAME: keycloak_user
+      KC_DB_PASSWORD: admin
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: localhost
+      KC_HOSTNAME_PORT: 8081
+      KC_HOSTNAME_STRICT: "false"
+      KC_HOSTNAME_STRICT_BACKCHANNEL: "false"
+      KC_HTTP_RELATIVE_PATH: /
+      KC_PROXY: edge
+      KC_PROXY_HEADERS: xforwarded
+      KC_PROXY_ADDRESS_FORWARDING: "true"
+      KC_HTTP_ENABLED: "true"
+    entrypoint: /bin/bash
+    command: -c "/opt/keycloak/bin/kc.sh build --features=scripts && /opt/keycloak/bin/kc.sh start-dev --import-realm"
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./keycloak-themes:/opt/keycloak/themes:ro
+      - ./keycloak-realm:/opt/keycloak/data/import:ro
+    restart: unless-stopped
+    networks:
+      - ostis-ann
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -f http://localhost:8080/health/ready || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  caddy:
+    image: caddy:2
+    container_name: ostis-ann-caddy
+    ports:
+      - "80:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - unified-api
+      - frontend
+      - gateway
+      - keycloak
+    restart: unless-stopped
+    networks:
+      - ostis-ann
+
+  gateway:
+    build:
+      context: ./problem-solver/py
+      dockerfile: gateway/Dockerfile
+    image: ostis-ann-gateway:dev
+    container_name: ostis-ann-gateway
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - KEYCLOAK_URL=http://keycloak:8080
+      - KEYCLOAK_REALM=ostis-ann
+      - TOKEN_ISSUER=http://localhost:8081/realms/ostis-ann
+      - RESOURCE_AUDIENCE=backend-service
+      - ALLOWED_ORIGINS=http://localhost:8080,http://localhost:8001
+      - TARGET_API=http://unified-api:8000
+      - JWKS_TTL=300
+      - FORCE_HTTPS=false
+      - LOG_LEVEL=DEBUG
+    networks:
+      - ostis-ann
+
+
+
+
+  web:
+    image: ostis/sc-web:prerelease-0.8.0
+    build:
+      context: ./sc-web
+      dockerfile: ./Dockerfile
+    container_name: ostis-ann-sc-web
+    restart: unless-stopped
+    ports:
+      - "8002:8000"
+    expose:
+      - 8000
+    networks:
+      - ostis-ann
+    command:
+      - "--server-host=problem-solver"
+    depends_on:
+     problem-solver:
+       condition: service_healthy
+
+  problem-solver:
+    image: ostis/ostis-ann:0.1.0
+    build:
+      context: ./
+      dockerfile: ./Dockerfile
+    container_name: ostis-ann-problem-solver
+    restart: unless-stopped
+    volumes:
+      - ./kb:/ostis-ann/kb
+      - kb-binary:/ostis-ann/kb.bin
+      - ./repo.path:/ostis-ann/repo.path
+      - ./ostis-ann.ini:/ostis-ann/ostis-ann.ini
+    networks:
+      - ostis-ann
+    ports:
+      - "8090:8090"
+    expose:
+      - 8090
+    healthcheck:
+      test: "/ostis-ann/problem-solver/sc-machine/scripts/healthcheck.sh"
+      interval: 5s
+      timeout: 10s
+      retries: 6
+      start_period: 120s
+    environment:
+      # Use the commented env variable if you need to rebuild KB every startup.
+      - "REBUILD_KB=1"
+      - "BINARY_PATH=/ostis-ann/bin"
+      - "BUILD_PATH=/ostis-ann/build"
+      - "CONFIG_PATH=/ostis-ann/ostis-ann.ini"
+      - "KB_PATH=../repo.path"
+    command:
+      - "serve"
+
+  py-sc-server:
+    image: ostis/ostis-ann-py-agents:0.1.0
+    build:
+      context: ./
+      dockerfile: ./problem-solver/py/Dockerfile
+    container_name: py-sc-server
+    restart: unless-stopped
+    depends_on:
+      problem-solver:
+        condition: service_healthy
+    volumes:
+      - ./kb:/ostis-ann/kb
+    command:
+      - "--host=problem-solver"
+    networks:
+      - ostis-ann
+
+volumes:
+  # kb-binary: { }
+  unified-chroma-db:
+    driver: local
+  db-data: { }
+  caddy_data:
+  caddy_config:
+  kb-binary: { }
+  huggingface-cache:
+
+networks:
+  ostis-ann: { }
 ```
 
-В секцию `environment:` сервиса `unified-api` добавьте:
-```yaml
-      - OSTIS_API_URL=http://ostis-adapter:8090
-      - OSTIS_TIMEOUT=10.0
-```
-И добавьте `ostis_adapter_data:` в общий раздел `volumes:` в конце файла `docker-compose.yml`.
-
-### Шаг 3. Соберите и запустите контейнеры
+### Шаг 2. Соберите и запустите контейнеры
 Из корневой директории `ostis-ann` выполните:
 
 ```bash
@@ -155,7 +353,7 @@ docker logs -f ostis-ann-unified-api
 ```
 *(При первом запуске контейнер загружает модель эмбеддингов `all-MiniLM-L6-v2` для ChromaDB; после появления сообщения о готовности нажмите `Ctrl + C`.)*
 
-### Шаг 4. Загрузите модели из Excel-таблиц в базы данных
+### Шаг 3. Загрузите модели из Excel-таблиц в базы данных
 После пересборки образа база `unified_rag_app.db` внутри контейнера создаётся заново. Выполните импорт таблиц `LLM`, `Embedding`, `OCR` и `VL`, а затем синхронизируйте каталог с базой знаний Агента 2:
 
 ```bash
@@ -170,7 +368,7 @@ Invoke-RestMethod -Method Post -Uri "[http://127.0.0.1:8000/api/v1/rag-designer/
 # curl -X POST [http://127.0.0.1:8000/api/v1/rag-designer/sync-catalog](http://127.0.0.1:8000/api/v1/rag-designer/sync-catalog)
 ```
 
-### Шаг 5. Проверка работоспособности
+### Шаг 4. Проверка работоспособности
 1. **Проверка адаптера OSTIS и интеграционных тестов:**
    ```powershell
    Invoke-RestMethod -Uri "[http://127.0.0.1:8090/api/ostis/cases](http://127.0.0.1:8090/api/ostis/cases)"
