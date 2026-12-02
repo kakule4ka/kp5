@@ -94,7 +94,7 @@
 Замените код вашего `docker-compose.yml` на этот:
 
 ```yaml
-  version: "3.8"
+version: "3.8"
 
 services:
   # Unified API Service - combines all microservices
